@@ -1,13 +1,17 @@
 """Command-line interface for WDTS."""
 
+from __future__ import annotations
+
 import argparse
 from pathlib import Path
 from typing import Optional, Sequence
 
-from interwoven_optimization import InterwovenOptimizationConfig, run_interwoven_optimization
-from pipeline import run_pipeline
-from skeletonization import SkeletonizationConfig, run_skeletonization
-
+from wdts.interwoven_optimization import (
+    InterwovenOptimizationConfig,
+    run_interwoven_optimization,
+)
+from wdts.pipeline import run_pipeline
+from wdts.skeletonization import SkeletonizationConfig, run_skeletonization
 
 __version__ = "1.0.0"
 
@@ -27,33 +31,56 @@ def _nonzero_integer(value):
 
 
 def _add_common_skeletonization_arguments(parser):
-    parser.add_argument("input", type=Path, help="TLS point cloud (.txt, .csv, .xyz, .ply or .pcd).")
-    parser.add_argument("-o", "--output", type=Path, default=Path("results"), help="Output root directory.")
-    parser.add_argument("--tree-id", help="Output tree identifier; defaults to the input file stem.")
-    parser.add_argument("--gamma", type=float, default=0.1, help="Droplet contraction/merging weight (default: 0.1).")
+    parser.add_argument(
+        "input",
+        type=Path,
+        help="TLS point cloud (.txt, .csv, .xyz, .ply or .pcd).",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=Path("results"),
+        help="Output root directory (default: results).",
+    )
+    parser.add_argument(
+        "--tree-id",
+        help="Output tree identifier; defaults to the input file stem.",
+    )
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=0.1,
+        help="Contraction trade-off weight between Huber and radial variance (default: 0.1).",
+    )
     parser.add_argument(
         "--skeleton-iterations",
         type=_positive_integer,
         default=5,
         metavar="N",
-        help="Maximum water-droplet iterations (default: 5).",
+        help="Maximum water-droplet entropy-reduction iterations (default: 5).",
     )
     parser.add_argument(
         "--save-intermediate",
         action="store_true",
-        help="Keep per-iteration diagnostic files.",
+        help="Save per-iteration intermediate droplets, skeletons, and entropy plots.",
     )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python run_wdts.py",
-        description="Water-droplet tree skeletonization with interwoven optimization.",
+        prog="wdts",
+        description=(
+            "WDTS: Water Droplet Model-Driven Entropy Optimization for "
+            "Individual Tree Skeletonization."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"WDTS {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    pipeline_parser = commands.add_parser("pipeline", help="Run both WDTS stages.")
+    pipeline_parser = commands.add_parser(
+        "pipeline", help="Run Stage 1 skeletonization and Stage 2 interwoven optimization."
+    )
     _add_common_skeletonization_arguments(pipeline_parser)
     pipeline_parser.add_argument(
         "--major-iterations",
@@ -67,21 +94,60 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_integer,
         default=10,
         metavar="N",
-        help="Geometry refinements per major iteration (default: 10).",
+        help="Geometry refinement steps per major iteration (default: 10).",
     )
-    pipeline_parser.add_argument("--jobs", type=_nonzero_integer, default=-1, help="Parallel jobs for edge fitting (default: all cores).")
+    pipeline_parser.add_argument(
+        "--jobs",
+        type=_nonzero_integer,
+        default=-1,
+        help="Parallel worker threads for edge optimization (default: -1, all cores).",
+    )
 
-    skeleton_parser = commands.add_parser("skeletonize", help="Run only initial skeletonization.")
+    skeleton_parser = commands.add_parser(
+        "skeletonize", help="Run Stage 1 water-droplet skeletonization only."
+    )
     _add_common_skeletonization_arguments(skeleton_parser)
 
-    optimize_parser = commands.add_parser("optimize", help="Run only interwoven optimization.")
-    optimize_parser.add_argument("--tls", type=Path, required=True, help="Original TLS point cloud.")
-    optimize_parser.add_argument("--skeleton", type=Path, required=True, help="Initial skeleton (.ply, .txt or .csv).")
-    optimize_parser.add_argument("-o", "--output", type=Path, required=True, help="Final skeleton .ply path.")
-    optimize_parser.add_argument("--major-iterations", type=_positive_integer, default=2, metavar="N")
-    optimize_parser.add_argument("--refinement-iterations", type=_positive_integer, default=10, metavar="N")
-    optimize_parser.add_argument("--jobs", type=_nonzero_integer, default=-1)
-    optimize_parser.add_argument("--save-intermediate", action="store_true")
+    optimize_parser = commands.add_parser(
+        "optimize", help="Run Stage 2 geometric-topological interwoven optimization only."
+    )
+    optimize_parser.add_argument(
+        "--tls", type=Path, required=True, help="Original TLS point cloud."
+    )
+    optimize_parser.add_argument(
+        "--skeleton",
+        type=Path,
+        required=True,
+        help="Initial skeleton (.ply, .txt or .csv).",
+    )
+    optimize_parser.add_argument(
+        "-o", "--output", type=Path, required=True, help="Final skeleton .ply path."
+    )
+    optimize_parser.add_argument(
+        "--major-iterations",
+        type=_positive_integer,
+        default=2,
+        metavar="N",
+        help="Maximum interwoven major iterations (default: 2).",
+    )
+    optimize_parser.add_argument(
+        "--refinement-iterations",
+        type=_positive_integer,
+        default=10,
+        metavar="N",
+        help="Geometry refinement steps per major iteration (default: 10).",
+    )
+    optimize_parser.add_argument(
+        "--jobs",
+        type=_nonzero_integer,
+        default=-1,
+        help="Parallel worker threads for edge optimization (default: -1, all cores).",
+    )
+    optimize_parser.add_argument(
+        "--save-intermediate",
+        action="store_true",
+        help="Save per-iteration intermediate .ply files.",
+    )
     return parser
 
 

@@ -1,0 +1,42 @@
+cff-version: 1.2.0
+message: "If you use WDTS in your research, please cite our ISPRS JPRS (2026) paper."
+title: "WDTS: Water Droplet Model-Driven Entropy Optimization for Individual Tree Skeletonization from Terrestrial Laser Scanning Point Clouds"
+type: software
+version: 1.0.0
+license: MIT
+repository-code: "https://github.com/Putaonjfu/WDTS"
+authors:
+  - family-names: Pu
+    given-names: Tao
+preferred-citation:
+  type: article
+  title: "WDTS: Water droplet model-driven entropy optimization for individual tree skeletonization from terrestrial laser scanning point clouds"
+  authors:
+    - family-names: Pu
+      given-names: Tao
+    - family-names: Du
+      given-names: Shenglan
+    - family-names: Sui
+      given-names: Mingming
+    - family-names: Chen
+      given-names: Dong
+    - family-names: Shen
+      given-names: Yueqian
+    - family-names: Chen
+      given-names: Yanming
+    - family-names: Kong
+      given-names: Yiyang
+    - family-names: Wang
+      given-names: Ziyou
+    - family-names: Poovvancheri
+      given-names: Jiju
+    - family-names: Zhang
+      given-names: Liqiang
+  journal: "ISPRS Journal of Photogrammetry and Remote Sensing"
+  volume: 238
+  start: 81
+  end: 113
+  year: 2026
+  publisher:
+    name: "Elsevier"
+  doi: "10.1016/j.isprsjprs.2026.04.050"

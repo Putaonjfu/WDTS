@@ -1,16 +1,18 @@
 """High-level orchestration for the complete two-stage WDTS workflow."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from interwoven_optimization import (
+from wdts.interwoven_optimization import (
     InterwovenOptimizationConfig,
     InterwovenOptimizationResult,
     run_interwoven_optimization,
 )
-from skeletonization import (
-    PathLike,
+from wdts.io import PathLike
+from wdts.skeletonization import (
     SkeletonizationConfig,
     SkeletonizationResult,
     run_skeletonization,
@@ -19,7 +21,7 @@ from skeletonization import (
 
 @dataclass
 class PipelineResult:
-    """Results from initial skeletonization and interwoven optimization."""
+    """Results from Stage 1 water-droplet skeletonization and Stage 2 optimization."""
 
     skeletonization: SkeletonizationResult
     optimization: InterwovenOptimizationResult
@@ -41,7 +43,7 @@ def run_pipeline(
     skeletonization_config: Optional[SkeletonizationConfig] = None,
     interwoven_config: Optional[InterwovenOptimizationConfig] = None,
 ) -> PipelineResult:
-    """Run skeletonization followed by geometric-topological optimization."""
+    """Run water-droplet skeletonization followed by interwoven optimization."""
     input_path = Path(input_path)
     tree_id = tree_id or input_path.stem
     initial = run_skeletonization(

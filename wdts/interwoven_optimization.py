@@ -1,12 +1,9 @@
-"""Geometric and topological interwoven optimization for WDTS skeletons.
+"""Geometric and topological interwoven optimization (WDTS Stage 2, Fig. f).
 
-The public entry point is :func:`run_interwoven_optimization`.  It accepts one
-TLS point-cloud file, one skeleton file, and an output path, so callers do not
-need to edit source-level directory constants before running the algorithm.
-
-The numerical procedure is intentionally kept separate from file orchestration:
-geometry refinement alternates with topology reconstruction, while optional
-intermediate files are controlled by :class:`InterwovenOptimizationConfig`.
+Alternates constrained per-edge SLSQP geometry refinement (centeredness under
+bounding-sphere, length-preservation, and decaying-rotation constraints),
+two-hop Laplacian smoothing, post-projection, minimum-edge enforcement, and
+hybrid Delaunay/DMST topology reconstruction.
 """
 
 from __future__ import annotations
@@ -19,20 +16,20 @@ from pathlib import Path
 
 from joblib import Parallel, delayed
 import numpy as np
-import open3d as o3d
-import pandas as pd
 from scipy.optimize import minimize
 from scipy.spatial import Delaunay, cKDTree as KDTree
 from tqdm import tqdm
 
+from wdts.io import load_skeleton, load_tls_point_cloud, save_skeleton
+
 
 @dataclass
 class InterwovenOptimizationConfig:
-    """Configuration for geometric/topological interwoven optimization.
+    """Configuration for geometric-topological interwoven optimization.
 
     ``global_tree_radius``, ``max_rotation_angle``, and the edge-reference maps
-    are runtime state used by the original algorithm.  A fresh configuration is
-    created automatically for each call when ``config`` is omitted.
+    store per-run runtime state. A fresh private copy is created automatically
+    on every call to :func:`run_interwoven_optimization`.
     """
 
     n_jobs: int = -1
@@ -107,6 +104,8 @@ class InterwovenOptimizationConfig:
             raise ValueError("topology_k must be at least 1.")
         if not 0.0 <= self.topology_prune_percentile <= 100.0:
             raise ValueError("topology_prune_percentile must be between 0 and 100.")
+
+
 @dataclass(frozen=True)
 class InterwovenOptimizationResult:
     """Result returned by :func:`run_interwoven_optimization`."""
@@ -133,12 +132,11 @@ def initialize_edge_references(parameters, sk_coords, edges):
         if k in parameters.edge_ref_dir and k in parameters.edge_ref_len:
             continue
         vec = sk_coords[int(v)] - sk_coords[int(u)]
-        L = float(np.linalg.norm(vec))
-        if L < 1e-9:
+        length = float(np.linalg.norm(vec))
+        if length < 1e-9:
             continue
-        d = vec / L
-        parameters.edge_ref_dir[k] = d
-        parameters.edge_ref_len[k] = L
+        parameters.edge_ref_dir[k] = vec / length
+        parameters.edge_ref_len[k] = length
 
 
 def _optimize_single_edge(
@@ -149,19 +147,14 @@ def _optimize_single_edge(
     parameters,
 ):
     u, v = int(edge[0]), int(edge[1])
-
-    if assigned_items is None:
-        return None
-
-    if len(assigned_items) == 0:
+    if assigned_items is None or len(assigned_items) == 0:
         return None
 
     tls_indices = np.asarray(assigned_items, dtype=int)
-    tls_weights = np.ones(len(tls_indices), dtype=float)
-
     if len(tls_indices) < 5:
         return None
 
+    tls_weights = np.ones(len(tls_indices), dtype=float)
     assigned_tls_points = tls_coords[tls_indices]
     w_sum = float(np.sum(tls_weights))
     if w_sum < 1e-12:
@@ -193,7 +186,6 @@ def _optimize_single_edge(
 
         mean_d = float(np.sum(tls_weights * d))
         var_metric = float(np.sum(tls_weights * (d - mean_d) ** 2))
-
         return var_metric / original_length_sq
 
     constraints = []
@@ -208,7 +200,7 @@ def _optimize_single_edge(
                 dist2 = float(np.linalg.norm(p2 - centroid))
                 return np.array([1.0 - dist1 / radius, 1.0 - dist2 / radius], dtype=float)
 
-            constraints.append({'type': 'ineq', 'fun': bounding_sphere_constraint})
+            constraints.append({"type": "ineq", "fun": bounding_sphere_constraint})
 
     if enable_length_preservation:
         def length_constraint_func(xyz_params):
@@ -216,11 +208,11 @@ def _optimize_single_edge(
             new_length_sq = float(np.sum((p1 - p2) ** 2))
             return (new_length_sq / original_length_sq) - 1.0
 
-        if optimizer_method == 'COBYLA':
-            constraints.append({'type': 'ineq', 'fun': length_constraint_func})
-            constraints.append({'type': 'ineq', 'fun': lambda x: -length_constraint_func(x)})
+        if optimizer_method == "COBYLA":
+            constraints.append({"type": "ineq", "fun": length_constraint_func})
+            constraints.append({"type": "ineq", "fun": lambda x: -length_constraint_func(x)})
         else:
-            constraints.append({'type': 'eq', 'fun': length_constraint_func})
+            constraints.append({"type": "eq", "fun": length_constraint_func})
 
     if enable_rotation_constraint and max_rotation_angle >= 0.0:
         if parameters.use_fixed_reference_for_rotation:
@@ -239,16 +231,15 @@ def _optimize_single_edge(
                 if n < 1e-12:
                     return 1.0
                 v_new = v_new / n
-                dotp = float(np.dot(v_new, ref_dir))
-                return dotp - cos_theta_max
+                return float(np.dot(v_new, ref_dir)) - cos_theta_max
 
-            constraints.append({'type': 'ineq', 'fun': rotation_constraint_func})
+            constraints.append({"type": "ineq", "fun": rotation_constraint_func})
 
     result = minimize(
         fun=objective_to_minimize,
         x0=np.concatenate([u_orig, v_orig]),
         method=optimizer_method,
-        constraints=constraints
+        constraints=constraints,
     )
 
     if result.success:
@@ -260,7 +251,8 @@ def _optimize_single_edge(
     return None
 
 
-def estimate_trunk_base_radius(skeleton_points, tls_points, slice_height=0.2):
+def estimate_trunk_base_radius(skeleton_points, tls_points, slice_height: float = 0.2) -> float:
+    """Estimate mean trunk base radius from TLS points within ``slice_height`` of root Z."""
     if skeleton_points is None or len(skeleton_points) == 0:
         print("[Warning] Skeleton points are empty. Cannot calculate radius.")
         return 0.0
@@ -282,13 +274,12 @@ def estimate_trunk_base_radius(skeleton_points, tls_points, slice_height=0.2):
         )
         return 0.0
 
-    slice_xy = points_in_slice[:, :2]
-    distances = np.linalg.norm(slice_xy - root_xy, axis=1)
-    radius = float(np.mean(distances))
-    return radius
+    distances = np.linalg.norm(points_in_slice[:, :2] - root_xy, axis=1)
+    return float(np.mean(distances))
 
 
 def smooth_skeleton_globally(sk_coords, edges, parameters):
+    """Apply 1-hop and 2-hop Laplacian smoothing to skeleton coordinates."""
     if (not parameters.enable_global_smoothing) or edges is None or len(edges) == 0:
         return sk_coords
 
@@ -317,21 +308,13 @@ def smooth_skeleton_globally(sk_coords, edges, parameters):
 
         if lam2 > 0:
             coords_mid = new_coords.copy()
-
             for i in range(n):
                 nb1 = adj[i]
                 if not nb1:
                     continue
-
-                nb2 = set()
-                for j in nb1:
-                    for k in adj[j]:
-                        if k != i:
-                            nb2.add(k)
-
+                nb2 = {k for j in nb1 for k in adj[j] if k != i}
                 if not nb2:
                     continue
-
                 avg2 = np.mean(coords_mid[list(nb2)], axis=0)
                 new_coords[i] = (1 - lam2) * new_coords[i] + lam2 * avg2
 
@@ -341,31 +324,31 @@ def smooth_skeleton_globally(sk_coords, edges, parameters):
 
 
 def project_edges_onto_constraints(sk_coords, edges, parameters, current_angle_limit_deg):
+    """Project edges back toward reference orientation and length limits."""
     if (not parameters.enable_post_projection) or edges is None or len(edges) == 0:
         return sk_coords
 
     coords = sk_coords.copy()
-    wL = float(parameters.length_projection_weight)
-    wA = float(parameters.angle_projection_weight)
+    w_len = float(parameters.length_projection_weight)
+    w_ang = float(parameters.angle_projection_weight)
     proj_iters = int(parameters.projection_iterations)
     cos_limit = float(np.cos(np.deg2rad(current_angle_limit_deg)))
+    sin_limit = float(np.sin(np.deg2rad(current_angle_limit_deg)))
 
     for _ in range(proj_iters):
         for (u, v) in edges:
             u, v = int(u), int(v)
-
             p1 = coords[u].copy()
             p2 = coords[v].copy()
             mid = 0.5 * (p1 + p2)
 
             vec = p2 - p1
-            L = float(np.linalg.norm(vec))
-            if L < 1e-12:
+            length = float(np.linalg.norm(vec))
+            if length < 1e-12:
                 continue
 
-            cur_dir = vec / L
+            cur_dir = vec / length
             k = _canonical_edge(u, v)
-
             ref_dir = (
                 parameters.edge_ref_dir.get(k, None)
                 if parameters.use_fixed_reference_for_rotation
@@ -377,22 +360,16 @@ def project_edges_onto_constraints(sk_coords, edges, parameters, current_angle_l
                 else None
             )
 
-            if ref_dir is not None and wA > 0:
+            if ref_dir is not None and w_ang > 0:
                 dotp = float(np.dot(cur_dir, ref_dir))
-
                 if dotp < cos_limit:
                     uvec = cur_dir - dotp * ref_dir
                     nu = float(np.linalg.norm(uvec))
-
                     if nu > 1e-12:
                         uvec = uvec / nu
-                        target_dir = (
-                            cos_limit * ref_dir
-                            + float(np.sin(np.deg2rad(current_angle_limit_deg)))
-                            * uvec
+                        target_dir = _unit_vector_or_none(
+                            cos_limit * ref_dir + sin_limit * uvec
                         )
-                        target_dir = _unit_vector_or_none(target_dir)
-
                         if target_dir is not None:
                             use_len = (
                                 ref_len
@@ -400,28 +377,23 @@ def project_edges_onto_constraints(sk_coords, edges, parameters, current_angle_l
                                     ref_len is not None
                                     and parameters.use_fixed_reference_for_length
                                 )
-                                else L
+                                else length
                             )
                             p1_t = mid - 0.5 * use_len * target_dir
                             p2_t = mid + 0.5 * use_len * target_dir
-
-                            p1 = (1 - wA) * p1 + wA * p1_t
-                            p2 = (1 - wA) * p2 + wA * p2_t
-
+                            p1 = (1 - w_ang) * p1 + w_ang * p1_t
+                            p2 = (1 - w_ang) * p2 + w_ang * p2_t
                             vec = p2 - p1
-                            L = float(np.linalg.norm(vec))
-                            if L > 1e-12:
-                                cur_dir = vec / L
+                            length = float(np.linalg.norm(vec))
+                            if length > 1e-12:
+                                cur_dir = vec / length
 
-            if ref_len is not None and wL > 0:
-                if L > 1e-12:
-                    scale = ref_len / L
-                    vec_scaled = vec * scale
-                    p1_t = mid - 0.5 * vec_scaled
-                    p2_t = mid + 0.5 * vec_scaled
-
-                    p1 = (1 - wL) * p1 + wL * p1_t
-                    p2 = (1 - wL) * p2 + wL * p2_t
+            if ref_len is not None and w_len > 0 and length > 1e-12:
+                vec_scaled = vec * (ref_len / length)
+                p1_t = mid - 0.5 * vec_scaled
+                p2_t = mid + 0.5 * vec_scaled
+                p1 = (1 - w_len) * p1 + w_len * p1_t
+                p2 = (1 - w_len) * p2 + w_len * p2_t
 
             coords[u] = p1
             coords[v] = p2
@@ -430,11 +402,8 @@ def project_edges_onto_constraints(sk_coords, edges, parameters, current_angle_l
 
 
 def enforce_minimum_edge_length(sk_coords, edges, parameters):
-    if (
-        not parameters.enable_min_edge_length
-        or edges is None
-        or len(edges) == 0
-    ):
+    """Prevent edge collapse below a minimum fraction of reference edge length."""
+    if not parameters.enable_min_edge_length or edges is None or len(edges) == 0:
         return sk_coords
 
     coords = sk_coords.copy()
@@ -444,35 +413,29 @@ def enforce_minimum_edge_length(sk_coords, edges, parameters):
 
     for _ in range(iters):
         for (u, v) in edges:
-            u = int(u)
-            v = int(v)
-
+            u, v = int(u), int(v)
             k = _canonical_edge(u, v)
             ref_len = parameters.edge_ref_len.get(k, None)
             if ref_len is None:
                 continue
 
             min_len = factor * float(ref_len)
-            p1 = coords[u]
-            p2 = coords[v]
-
+            p1, p2 = coords[u], coords[v]
             vec = p2 - p1
-            L = float(np.linalg.norm(vec))
+            length = float(np.linalg.norm(vec))
 
-            if L < 1e-12:
+            if length < 1e-12:
                 ref_dir = parameters.edge_ref_dir.get(k, None)
                 if ref_dir is None:
                     continue
-
                 mid = 0.5 * (p1 + p2)
                 p1_t = mid - 0.5 * min_len * ref_dir
                 p2_t = mid + 0.5 * min_len * ref_dir
             else:
-                if L >= min_len:
+                if length >= min_len:
                     continue
-
                 mid = 0.5 * (p1 + p2)
-                dirv = vec / L
+                dirv = vec / length
                 p1_t = mid - 0.5 * min_len * dirv
                 p2_t = mid + 0.5 * min_len * dirv
 
@@ -488,7 +451,7 @@ def optimize_skeleton_geometry(
     edges,
     parameters,
     *,
-    major_iteration_number=1,
+    major_iteration_number: int = 1,
     intermediate_output_stem=None,
 ):
     """Refine skeleton coordinates for one major interwoven iteration."""
@@ -507,7 +470,7 @@ def optimize_skeleton_geometry(
         range(parameters.refinement_iterations),
         desc="Inner geometry refinement",
         leave=False,
-        ncols=120
+        ncols=120,
     )
 
     for i in iterable_inner:
@@ -519,12 +482,10 @@ def optimize_skeleton_geometry(
             parameters.rotation_decay_start - parameters.rotation_decay_end
         ) * progress
         parameters.max_rotation_angle = float(current_angle_limit)
-
         iterable_inner.set_postfix(angle=f"{current_angle_limit:.1f}°")
 
         sk_coords_current = optimized_skeleton_points[:, :3]
         edge_to_tls_items = defaultdict(list)
-
         sk_tree = KDTree(sk_coords_current)
 
         point_to_edge_map = [[] for _ in range(len(sk_coords_current))]
@@ -533,9 +494,7 @@ def optimize_skeleton_geometry(
             point_to_edge_map[u].append(edge_idx)
             point_to_edge_map[v].append(edge_idx)
 
-        K_filter = 10
-        k_val = min(K_filter, len(sk_coords_current))
-
+        k_val = min(10, len(sk_coords_current))
         if k_val > 0:
             _, nearest_sk_indices_group = sk_tree.query(tls_coords, k=k_val)
             if nearest_sk_indices_group.ndim == 1:
@@ -547,12 +506,10 @@ def optimize_skeleton_geometry(
                     sk_idx = int(sk_idx)
                     if sk_idx < len(point_to_edge_map):
                         candidate_edge_indices_set.update(point_to_edge_map[sk_idx])
-
                 if not candidate_edge_indices_set:
                     continue
 
                 candidate_edge_indices = np.array(list(candidate_edge_indices_set), dtype=int)
-
                 p = tls_point[np.newaxis, :]
                 u_indices = edges[candidate_edge_indices][:, 0].astype(int)
                 v_indices = edges[candidate_edge_indices][:, 1].astype(int)
@@ -579,8 +536,7 @@ def optimize_skeleton_geometry(
 
                 if parameters.global_tree_radius > 0:
                     dist_threshold = (
-                        parameters.global_tree_radius
-                        * parameters.association_radius_factor
+                        parameters.global_tree_radius * parameters.association_radius_factor
                     )
                     dist_mask = distances <= dist_threshold
                     if not np.any(dist_mask):
@@ -601,12 +557,9 @@ def optimize_skeleton_geometry(
                     filtered[edge_idx] = items
                     continue
 
-                u, v = edges[edge_idx]
-                u, v = int(u), int(v)
+                u, v = int(edges[edge_idx][0]), int(edges[edge_idx][1])
                 p1, p2 = sk_coords_current[u], sk_coords_current[v]
-
                 tls_indices = np.asarray(items, dtype=int)
-
                 assigned_points = tls_coords[tls_indices]
 
                 line_vec = p2 - p1
@@ -614,21 +567,18 @@ def optimize_skeleton_geometry(
                 if l2 < 1e-12:
                     distances = np.linalg.norm(assigned_points - p1, axis=1)
                 else:
-                    t = np.dot(assigned_points - p1, line_vec) / l2
-                    t = np.clip(t, 0, 1)
+                    t = np.clip(np.dot(assigned_points - p1, line_vec) / l2, 0, 1)
                     proj = p1 + t[:, None] * line_vec
                     distances = np.linalg.norm(assigned_points - proj, axis=1)
 
-                mean_dist = float(np.mean(distances))
-                std_dist = float(np.std(distances))
-                thr = mean_dist + parameters.noise_filtering_n_std * std_dist
-
+                thr = float(np.mean(distances)) + parameters.noise_filtering_n_std * float(
+                    np.std(distances)
+                )
                 keep = distances < thr
                 if not np.any(keep):
                     continue
-
                 filtered[edge_idx] = [
-                    int(tls_indices[i]) for i in range(len(keep)) if keep[i]
+                    int(tls_indices[idx]) for idx in range(len(keep)) if keep[idx]
                 ]
 
             edge_to_tls_items = filtered
@@ -639,11 +589,10 @@ def optimize_skeleton_geometry(
                 edge_to_tls_items.get(idx),
                 tls_coords,
                 sk_coords_current,
-                parameters
+                parameters,
             )
             for idx, edge in enumerate(edges)
         ]
-
         results = Parallel(n_jobs=parameters.n_jobs, backend="threading")(tasks)
 
         sum_of_positions = np.zeros_like(sk_coords_current)
@@ -670,19 +619,20 @@ def optimize_skeleton_geometry(
 
         updated_indices = np.where(update_weights > 0)[0]
         if len(updated_indices) > 0:
-            avg_pos = sum_of_positions[updated_indices] / update_weights[updated_indices, None]
+            avg_pos = (
+                sum_of_positions[updated_indices] / update_weights[updated_indices, None]
+            )
             optimized_skeleton_points[updated_indices, :3] = avg_pos
 
         optimized_skeleton_points[:, :3] = smooth_skeleton_globally(
             optimized_skeleton_points[:, :3], edges, parameters
         )
-
         if can_save_inner_results:
-            out_smooth = (
-                f"{output_stem}_major_{major_iteration_number}_inner_{i + 1}"
-                "_global_smoothing.ply"
+            save_skeleton(
+                f"{output_stem}_major_{major_iteration_number}_inner_{i + 1}_global_smoothing.ply",
+                optimized_skeleton_points,
+                edges,
             )
-            save_skeleton(out_smooth, optimized_skeleton_points, edges)
 
         optimized_skeleton_points[:, :3] = project_edges_onto_constraints(
             optimized_skeleton_points[:, :3],
@@ -690,167 +640,33 @@ def optimize_skeleton_geometry(
             parameters,
             current_angle_limit_deg=parameters.max_rotation_angle,
         )
-
         if can_save_inner_results:
-            out_proj = (
-                f"{output_stem}_major_{major_iteration_number}_inner_{i + 1}"
-                "_project_edges_onto_constraints.ply"
+            save_skeleton(
+                f"{output_stem}_major_{major_iteration_number}_inner_{i + 1}_project_edges_onto_constraints.ply",
+                optimized_skeleton_points,
+                edges,
             )
-            save_skeleton(out_proj, optimized_skeleton_points, edges)
 
         optimized_skeleton_points[:, :3] = enforce_minimum_edge_length(
             optimized_skeleton_points[:, :3], edges, parameters
         )
-
         if can_save_inner_results:
-            out_minedge = (
-                f"{output_stem}_major_{major_iteration_number}_inner_{i + 1}"
-                "_enforce_minimum_edge_length.ply"
+            save_skeleton(
+                f"{output_stem}_major_{major_iteration_number}_inner_{i + 1}_enforce_minimum_edge_length.ply",
+                optimized_skeleton_points,
+                edges,
             )
-            save_skeleton(out_minedge, optimized_skeleton_points, edges)
-
-        if can_save_inner_results:
-            inner_loop_output_path = (
-                f"{output_stem}_major_{major_iteration_number}"
-                f"_inner_{i + 1}.ply"
+            save_skeleton(
+                f"{output_stem}_major_{major_iteration_number}_inner_{i + 1}.ply",
+                optimized_skeleton_points,
+                edges,
             )
-            save_skeleton(inner_loop_output_path, optimized_skeleton_points, edges)
 
     return optimized_skeleton_points
 
 
-def _validate_xyz_points(points, *, path, data_name, minimum_points):
-    points = np.asarray(points, dtype=np.float64)
-    if points.ndim != 2 or points.shape[1] != 3:
-        raise ValueError(f"{data_name} must provide exactly three selected xyz columns: {path}")
-    if len(points) < minimum_points:
-        raise ValueError(
-            f"{data_name} must contain at least {minimum_points} points; found {len(points)}: {path}"
-        )
-    if not np.all(np.isfinite(points)):
-        raise ValueError(f"{data_name} contains NaN or infinite xyz coordinates: {path}")
-    return points
-
-
-def _load_xyz_text(filepath: str | Path, *, data_name: str, minimum_points: int) -> np.ndarray:
-    """Read the first three numeric columns from a delimited text file.
-
-    The first non-comment row may either be data or a column header.  This
-    avoids the previous ``header=0`` behavior, which discarded the first point
-    from headerless files.
-    """
-    path = Path(filepath)
-    if not path.is_file():
-        raise FileNotFoundError(f"{data_name} file does not exist: {path}")
-
-    try:
-        table = pd.read_csv(
-            path,
-            sep=r"[\s,;]+",
-            comment="#",
-            header=None,
-            engine="python",
-        )
-    except Exception as exc:
-        raise ValueError(f"Failed to parse {data_name} file '{path}': {exc}") from exc
-
-    if table.shape[1] < 3:
-        raise ValueError(
-            f"{data_name} file must contain at least three columns (x, y, z): {path}"
-        )
-
-    xyz = table.iloc[:, :3].apply(pd.to_numeric, errors="coerce")
-    valid_rows = xyz.notna().all(axis=1).to_numpy()
-    invalid_rows = np.flatnonzero(~valid_rows)
-    if len(invalid_rows) > 0:
-        header = [str(value).strip().lower() for value in table.iloc[0, :3]]
-        has_xyz_header = int(invalid_rows[0]) == 0 and header == ["x", "y", "z"]
-        invalid_data_rows = invalid_rows[invalid_rows != 0] if has_xyz_header else invalid_rows
-        if not has_xyz_header or len(invalid_data_rows) > 0:
-            bad_row = int(invalid_data_rows[0]) + 1
-            raise ValueError(
-                f"{data_name} contains invalid xyz data at parsed row {bad_row}; "
-                f"only one optional x/y/z header is allowed: {path}"
-            )
-
-    points = xyz.loc[valid_rows].to_numpy(dtype=np.float64)
-    return _validate_xyz_points(
-        points,
-        path=path,
-        data_name=data_name,
-        minimum_points=minimum_points,
-    )
-
-
-def load_tls_point_cloud(filepath: str | Path) -> np.ndarray:
-    """Load TLS xyz coordinates from TXT, CSV, XYZ, PLY, or PCD input."""
-    path = Path(filepath)
-    if path.suffix.lower() in {".ply", ".pcd"}:
-        if not path.is_file():
-            raise FileNotFoundError(f"TLS point-cloud file does not exist: {path}")
-        point_cloud = o3d.io.read_point_cloud(str(path))
-        points = np.asarray(point_cloud.points, dtype=np.float64)
-        return _validate_xyz_points(
-            points,
-            path=path,
-            data_name="TLS point cloud",
-            minimum_points=3,
-        )
-    return _load_xyz_text(path, data_name="TLS point cloud", minimum_points=3)
-
-
-def load_skeleton(filepath: str | Path) -> np.ndarray:
-    """Load skeleton vertices from a TXT, CSV, or PLY file."""
-    path = Path(filepath)
-    suffix = path.suffix.lower()
-    if suffix in {".txt", ".csv"}:
-        return _load_xyz_text(path, data_name="Skeleton", minimum_points=2)
-    if suffix != ".ply":
-        raise ValueError(
-            f"Unsupported skeleton format '{path.suffix}'. Use .txt, .csv, or .ply: {path}"
-        )
-    if not path.is_file():
-        raise FileNotFoundError(f"Skeleton file does not exist: {path}")
-
-    line_set = o3d.io.read_line_set(str(path))
-    points = np.asarray(line_set.points, dtype=np.float64)
-    if len(points) == 0:
-        point_cloud = o3d.io.read_point_cloud(str(path))
-        points = np.asarray(point_cloud.points, dtype=np.float64)
-    return _validate_xyz_points(
-        points,
-        path=path,
-        data_name="Skeleton",
-        minimum_points=2,
-    )
-
-
-def save_skeleton(
-    filepath: str | Path,
-    points: np.ndarray,
-    edges: np.ndarray,
-) -> None:
-    """Write skeleton vertices and edges as an ASCII PLY line set."""
-    if points is None or len(points) == 0:
-        raise ValueError("Cannot save an empty skeleton point array.")
-    if edges is None:
-        raise ValueError("Cannot save a skeleton without an edge array.")
-
-    path = Path(filepath)
-    if path.suffix.lower() != ".ply":
-        raise ValueError(f"Skeleton output path must use the .ply extension: {path}")
-
-    line_set = o3d.geometry.LineSet(
-        points=o3d.utility.Vector3dVector(points[:, :3]),
-        lines=o3d.utility.Vector2iVector(edges)
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not o3d.io.write_line_set(str(path), line_set, write_ascii=True):
-        raise OSError(f"Failed to write optimized skeleton: {path}")
-
-
 def reconstruct_skeleton_topology(parameters, skeleton_points):
-    """Reconstruct skeleton edges with the original hybrid Delaunay/DMST method."""
+    """Reconstruct skeleton edges using hybrid local/global Delaunay + weighted DMST."""
     if skeleton_points is None or len(skeleton_points) < 2:
         return None
 
@@ -893,32 +709,25 @@ def reconstruct_skeleton_topology(parameters, skeleton_points):
         num_points = len(points)
         adj = {i: set() for i in range(num_points)}
 
-        k_val = params.topology_k
-        k_val = min(k_val, num_points - 1)
+        k_val = min(params.topology_k, num_points - 1)
         kdtree = KDTree(points)
         _, indices = kdtree.query(points, k=k_val + 1, workers=-1)
+        if indices.ndim == 1:
+            indices = indices[:, np.newaxis]
 
         def _add_knn_fallback_edges_with_prune(i, nbrs):
             if len(nbrs) == 0:
                 return
             nbrs = np.array(nbrs[:k_val], dtype=int)
-
-            vec = points[nbrs] - points[i]
-            dists = np.linalg.norm(vec, axis=1)
-
+            dists = np.linalg.norm(points[nbrs] - points[i], axis=1)
             if len(dists) == 1:
                 keep_mask = np.array([True])
             else:
-                mu = float(np.mean(dists))
-                sd = float(np.std(dists))
-                thr = mu + sd
+                thr = float(np.mean(dists)) + float(np.std(dists))
                 keep_mask = dists <= thr
-
                 if not np.any(keep_mask):
                     keep_mask[np.argmin(dists)] = True
-
-            kept = nbrs[keep_mask]
-            for nb in kept:
+            for nb in nbrs[keep_mask]:
                 nb = int(nb)
                 adj[i].add(nb)
                 adj[nb].add(i)
@@ -927,10 +736,8 @@ def reconstruct_skeleton_topology(parameters, skeleton_points):
             valid_indices = indices[i, 1:]
             if len(valid_indices) < 1:
                 continue
-
             local_subset = np.hstack(([i], valid_indices))
             local_points = points[local_subset]
-
             try:
                 tri = Delaunay(local_points)
                 for simplex in tri.simplices:
@@ -945,22 +752,19 @@ def reconstruct_skeleton_topology(parameters, skeleton_points):
 
         try:
             tri_global = Delaunay(points)
-            all_g_edges = set()
-            for s in tri_global.simplices:
-                for a in range(4):
-                    for b in range(a + 1, 4):
-                        u, v = sorted((int(s[a]), int(s[b])))
-                        all_g_edges.add((u, v))
-
+            all_g_edges = {
+                tuple(sorted((int(s[a]), int(s[b]))))
+                for s in tri_global.simplices
+                for a in range(4)
+                for b in range(a + 1, 4)
+            }
             if all_g_edges:
                 edge_list = np.array(list(all_g_edges), dtype=int)
-                edge_vecs = points[edge_list[:, 0]] - points[edge_list[:, 1]]
-                edge_lens = np.linalg.norm(edge_vecs, axis=1)
-                prune_percentile = params.topology_prune_percentile
-                threshold = np.percentile(edge_lens, prune_percentile)
-                valid_mask = edge_lens <= threshold
-                valid_edges = edge_list[valid_mask]
-                for u, v in valid_edges:
+                edge_lens = np.linalg.norm(
+                    points[edge_list[:, 0]] - points[edge_list[:, 1]], axis=1
+                )
+                threshold = np.percentile(edge_lens, params.topology_prune_percentile)
+                for u, v in edge_list[edge_lens <= threshold]:
                     adj[int(u)].add(int(v))
                     adj[int(v)].add(int(u))
         except Exception as exc:
@@ -987,8 +791,7 @@ def reconstruct_skeleton_topology(parameters, skeleton_points):
             mst_dist = float(np.linalg.norm(points[start_node_idx] - points[neighbor]))
             dijkstra_dist = float(dist_to_root[start_node_idx] + mst_dist)
             total_weight = float(
-                params.topology_alpha * mst_dist
-                + params.topology_beta * dijkstra_dist
+                params.topology_alpha * mst_dist + params.topology_beta * dijkstra_dist
             )
             heapq.heappush(edge_heap, (total_weight, neighbor, start_node_idx))
 
@@ -998,10 +801,8 @@ def reconstruct_skeleton_topology(parameters, skeleton_points):
                 continue
             in_tree.add(new_node)
             parent[new_node] = existing_node
-
             mst_dist = float(np.linalg.norm(points[new_node] - points[existing_node]))
             dist_to_root[new_node] = float(dist_to_root[existing_node] + mst_dist)
-
             for neighbor in adj.get(new_node, []):
                 neighbor = int(neighbor)
                 if neighbor not in in_tree:
@@ -1018,8 +819,7 @@ def reconstruct_skeleton_topology(parameters, skeleton_points):
 
     adj = _build_hybrid_delaunay_graph(points_3d, parameters)
     adj = _ensure_connectivity(points_3d, adj)
-    final_edges = _build_weighted_tree(points_3d, adj, parameters)
-    return final_edges
+    return _build_weighted_tree(points_3d, adj, parameters)
 
 
 def run_interwoven_optimization(
@@ -1028,32 +828,7 @@ def run_interwoven_optimization(
     output_path: str | Path,
     config: InterwovenOptimizationConfig | None = None,
 ) -> InterwovenOptimizationResult:
-    """Run interwoven optimization for one TLS/skeleton pair.
-
-    Parameters
-    ----------
-    tls_path:
-        Headered/headerless text, PLY, or PCD point cloud.
-    skeleton_path:
-        Initial skeleton vertices in TXT, CSV, or PLY format.
-    output_path:
-        Destination PLY file for the optimized line-set skeleton.
-    config:
-        Optional :class:`InterwovenOptimizationConfig`.  The default preserves
-        the numerical settings of the original implementation.
-
-    Returns
-    -------
-    InterwovenOptimizationResult
-        Optimized points, reconstructed edges, and the final output path.
-
-    Notes
-    -----
-    Input, topology, optimization, and output errors intentionally propagate to
-    the caller.  This makes failed runs visible to scripts and batch pipelines.
-    """
-    # The algorithm updates radius, angle, and edge-reference state while it
-    # runs.  Work on a private copy so callers can safely reuse their config.
+    """Run geometric-topological interwoven optimization for one TLS/skeleton pair."""
     parameters = deepcopy(config) if config is not None else InterwovenOptimizationConfig()
     final_output_path = Path(output_path)
     parameters.validate()
@@ -1062,12 +837,15 @@ def run_interwoven_optimization(
             f"Interwoven optimization output must be a .ply file: {final_output_path}"
         )
     resolved_output = final_output_path.expanduser().resolve()
-    for input_label, input_path in (("TLS input", tls_path), ("skeleton input", skeleton_path)):
+    for input_label, input_path in (
+        ("TLS input", tls_path),
+        ("skeleton input", skeleton_path),
+    ):
         if resolved_output == Path(input_path).expanduser().resolve():
-            raise ValueError(f"Output path must not overwrite the {input_label}: {final_output_path}")
+            raise ValueError(
+                f"Output path must not overwrite the {input_label}: {final_output_path}"
+            )
 
-    # Edge references are specific to one input skeleton.  They remain fixed
-    # across all major iterations in this run, as in the original algorithm.
     parameters.edge_ref_dir.clear()
     parameters.edge_ref_len.clear()
 
@@ -1082,8 +860,7 @@ def run_interwoven_optimization(
     parameters.global_tree_radius = float(tree_radius)
     print(
         f"  [Info] Automatically computed tree radius: {tree_radius:.4f} m, "
-        f"distance threshold: "
-        f"{tree_radius * parameters.association_radius_factor:.4f} m"
+        f"distance threshold: {tree_radius * parameters.association_radius_factor:.4f} m"
     )
 
     current_edges = reconstruct_skeleton_topology(parameters, current_skeleton_points)
@@ -1133,16 +910,15 @@ def run_interwoven_optimization(
             )
 
         if parameters.save_intermediate_results:
-            iteration_output_path = (
-                f"{output_stem}_major_iter_{major_iteration_number}"
-                f"{output_extension}"
+            save_skeleton(
+                f"{output_stem}_major_iter_{major_iteration_number}{output_extension}",
+                current_skeleton_points,
+                current_edges,
             )
-            save_skeleton(iteration_output_path, current_skeleton_points, current_edges)
 
         if len(current_skeleton_points) == len(points_before_major_iteration):
             displacement = np.linalg.norm(
-                current_skeleton_points[:, :3]
-                - points_before_major_iteration[:, :3],
+                current_skeleton_points[:, :3] - points_before_major_iteration[:, :3],
                 axis=1,
             )
             if float(np.mean(displacement)) < float(parameters.convergence_threshold):

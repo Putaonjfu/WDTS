@@ -1,6 +1,6 @@
-"""Convenient repository-level launcher for WDTS."""
+"""Repository-level CLI launcher for WDTS."""
 
-from cli import main
+from wdts.cli import main
 
 
 if __name__ == "__main__":
